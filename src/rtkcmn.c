@@ -273,7 +273,7 @@ static char codepris[7][MAXFREQ][16]={  /* code priority for each freq-index */
     {"CABXZ"   ,"XIQ"       ,"XIQ"     ,"ABCXZ"  ,"IQX"     ,""}, /* GAL */
     {"CLSXZBE" ,"LSX"       ,"IQXDPZ"  ,"LSXEZ"  ,""        ,""}, /* QZS */
     {"C"       ,"IQX"       ,""        ,""       ,""        ,""}, /* SBS */
-    {"IQX"     ,"IQXDPZ"    ,"DPX"     ,"IQXDPZA","DPXSLZAN","DPX"}, /* BDS */
+    {"IQX"     ,"IQXDPZA"   ,"DPXSLZAN","DPX"    ,"IQXDPZ"  ,"DPX"}, /* BDS */
     {"ABCX"    ,"ABCX"      ,"DPX"     ,""       ,""        ,""}  /* IRN */
 };
 static fatalfunc_t *fatalfunc=NULL; /* fatal callback function */
@@ -684,10 +684,10 @@ static int code2freq_BDS(uint8_t code, double *freq)
 
     switch (obs[0]) {
         case '2': *freq=FREQ1_CMP; return 0; /* B1I */
-        case '7': *freq=FREQ2_CMP; return 1; /* B2,B2b */
-        case '5': *freq=FREQL5;    return 2; /* B2a */
-        case '6': *freq=FREQ3_CMP; return 3; /* B3 */
-        case '1': *freq=FREQL1;    return 4; /* B1C,B1A */
+        case '6': *freq=FREQ3_CMP; return 1; /* B3 */
+        case '1': *freq=FREQL1;    return 2; /* B1C,B1A */
+        case '5': *freq=FREQL5;    return 3; /* B2a */
+        case '7': *freq=FREQ2_CMP; return 4; /* B2,B2b */
         case '8': *freq=FREQE5ab;  return 5; /* B2ab */
     }
     return -1;
@@ -716,7 +716,7 @@ static int code2freq_IRN(uint8_t code, double *freq)
 *            Galileo   E1    E5b   E5a   E6   E5ab    -
 *            QZSS      L1    L2    L5    L6     -     -
 *            SBAS      L1     -    L5     -     -     -
-*            BDS       B1    B2b   B2a   B3   B1C   B2ab
+*            BDS       B1    B3    B1C   B2a   B2b   B2ab
 *            NavIC     L5     S    L1     -     -     -
 *-----------------------------------------------------------------------------*/
 extern int code2idx(int sys, uint8_t code)
@@ -2578,12 +2578,22 @@ static int readantex(const char *file, pcvs_t *pcvs)
             if (!str2time(buff,0,43,&pcv.te)) continue;
         }
         else if (strstr(buff+60,"START OF FREQUENCY")) {
+            int sys;
             if (!pcv.sat&&buff[3]!='G') continue; /* only read rec ant for GPS */
             if (sscanf(buff+4,"%d",&f)<1) continue;
-            for (i=0;freqs[i];i++) if (freqs[i]==f) break;
-            if (freqs[i]) freq=i+1;
-            /* for Galileo E5b: save to E2, not E7  */
-            if (satsys(pcv.sat,NULL)==SYS_GAL&&f==7) freq=2;
+            sys=satsys(pcv.sat,NULL);
+            freq=0;
+            if (sys==SYS_CMP) {
+                /* BDS: B1I(C02)->0, B3I(C06)->1, B1C(C01)->2 */
+                if      (f==2) freq=1;
+                else if (f==6) freq=2;
+                else if (f==1) freq=3;
+            }
+            else {
+                for (i=0;freqs[i];i++) if (freqs[i]==f) {freq=i+1; break;}
+                /* for Galileo E5b: save to E2, not E7  */
+                if (sys==SYS_GAL&&f==7) freq=2;
+            }
         }
         else if (strstr(buff+60,"END OF FREQUENCY")) {
             freq=0;
@@ -3312,6 +3322,12 @@ extern void freenav(nav_t *nav, int opt)
     if (opt&0x10) {free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;}
     if (opt&0x20) {free(nav->alm ); nav->alm =NULL; nav->na=nav->namax=0;}
     if (opt&0x40) {free(nav->tec ); nav->tec =NULL; nav->nt=nav->ntmax=0;}
+    if (opt&0x80) {
+        free(nav->osb ); nav->osb =NULL; nav->no   =nav->nomax   =0;
+        free(nav->osbi); nav->osbi=NULL; nav->ni   =nav->nimax   =0;
+        free(nav->osbs); nav->osbs=NULL; nav->nosbs=nav->nosbsmax=0;
+        free(nav->obx ); nav->obx =NULL; nav->nobx =nav->nobxmax =0;
+    }
 }
 
 /* execute command -------------------------------------------------------------

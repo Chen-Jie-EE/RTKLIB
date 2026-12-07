@@ -681,6 +681,11 @@ static void readpreceph(const char **infile, int n, const prcopt_t *prcopt,
 
     nav->ne=nav->nemax=0;
     nav->nc=nav->ncmax=0;
+    nav->no=nav->nomax=0;
+    nav->ni=nav->nimax=0;
+    nav->nosbs=nav->nosbsmax=0;
+    nav->nobx=nav->nobxmax=0;
+    memset(nav->wl_valid,0,sizeof(nav->wl_valid));
     sbs->n =sbs->nmax =0;
 
     /* read precise ephemeris files */
@@ -692,6 +697,11 @@ static void readpreceph(const char **infile, int n, const prcopt_t *prcopt,
     for (i=0;i<n;i++) {
         if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
         readrnxc(infile[i],nav);
+    }
+    /* read ORBEX attitude files */
+    for (i=0;i<n;i++) {
+        if (strstr(infile[i],"%r")||strstr(infile[i],"%b")) continue;
+        readobx(infile[i],nav);
     }
     /* read sbas message files */
     for (i=0;i<n;i++) {
@@ -720,6 +730,10 @@ static void freepreceph(nav_t *nav, sbs_t *sbs)
 
     free(nav->peph); nav->peph=NULL; nav->ne=nav->nemax=0;
     free(nav->pclk); nav->pclk=NULL; nav->nc=nav->ncmax=0;
+    free(nav->osb ); nav->osb =NULL; nav->no=nav->nomax=0;
+    free(nav->osbi); nav->osbi=NULL; nav->ni=nav->nimax=0;
+    free(nav->osbs); nav->osbs=NULL; nav->nosbs=nav->nosbsmax=0;
+    free(nav->obx ); nav->obx =NULL; nav->nobx=nav->nobxmax=0;
     free(sbs->msgs); sbs->msgs=NULL; sbs->n =sbs->nmax =0;
     for (i=0;i<nav->nt;i++) {
         free(nav->tec[i].data);
@@ -1103,8 +1117,9 @@ static int execses(gtime_t ts, gtime_t te, double ti, const prcopt_t *popt,
         reppath(fopt->dcb,path,ts,"","");
         dcb_ok=readdcb(path,&navs,stas);
     }
-    if (!dcb_ok) {
-
+    if (*fopt->obx) {  /* read ORBEX attitude file if specified in options */
+        reppath(fopt->obx,path,ts,"","");
+        readobx(path,&navs);
     }
     /* set antenna parameters */
     if (popt_.mode!=PMODE_SINGLE) {

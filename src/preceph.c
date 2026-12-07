@@ -459,15 +459,167 @@ extern double code2bias(const nav_t *nav, int sys, int sat, int code, int mode) 
     }
     return bias;
 }
-/* read DCB parameters from BIA or BSX file ------------------------------------
-*    - supports satellite code biases only
+/* parse SINEX BIAS timestamp (YYYY:DOY:SSSSS or YY:DOY:SSSSS) ------------*/
+static int parse_biastime(const char *s, gtime_t *time)
+{
+    int yr=0,doy=0;
+    double sec=0.0,ep[6]={2000,1,1,0,0,0};
+
+    if (sscanf(s,"%d:%d:%lf",&yr,&doy,&sec)<3||doy<=0) return 0;
+    if (yr<100) yr+=(yr<80)?2000:1900;
+    ep[0]=(double)yr;
+    *time=timeadd(epoch2time(ep),(doy-1)*86400.0+sec);
+    return 1;
+}
+/* compare OSB item for sorting/searching -----------------------------------*/
+static uint32_t osbi_key(const osbi_t *a)
+{
+    return ((uint32_t)a->type<<24)|((uint32_t)a->sat<<8)|(uint32_t)a->code;
+}
+static int cmp_osbi(const void *p1, const void *p2)
+{
+    uint32_t k1=osbi_key((const osbi_t *)p1);
+    uint32_t k2=osbi_key((const osbi_t *)p2);
+    return k1<k2?-1:(k1>k2?1:0);
+}
+static int cmp_osb_ep(const void *p1, const void *p2)
+{
+    const osb_t *a=(const osb_t *)p1,*b=(const osb_t *)p2;
+    double dt=timediff(a->ts,b->ts);
+    if (fabs(dt)>1E-3) return dt<0.0?-1:1;
+    dt=timediff(a->te,b->te);
+    return fabs(dt)<=1E-3?0:(dt<0.0?-1:1);
+}
+/* add static OSB entry ------------------------------------------------------*/
+static int add_osb_static(nav_t *nav, uint16_t sat, uint8_t code,
+                          uint8_t type, float bias)
+{
+    osbi_t *p;
+    int nmax;
+
+    if (nav->nosbs>=nav->nosbsmax) {
+        nmax=nav->nosbsmax<=0?256:nav->nosbsmax*2;
+        if (!(p=(osbi_t *)realloc(nav->osbs,sizeof(osbi_t)*nmax))) return 0;
+        nav->osbs=p;
+        nav->nosbsmax=nmax;
+    }
+    p=nav->osbs+nav->nosbs++;
+    p->sat=sat;
+    p->code=code;
+    p->type=type;
+    p->bias=bias;
+    return 1;
+}
+/* add time-varying OSB entry ------------------------------------------------*/
+static int add_osb_dyn(nav_t *nav, gtime_t ts, gtime_t te, uint16_t sat,
+                       uint8_t code, uint8_t type, float bias)
+{
+    osb_t *ep;
+    osbi_t *it;
+    int nmax;
+
+    if (nav->no==0||fabs(timediff(ts,nav->osb[nav->no-1].ts))>1.0||
+        fabs(timediff(te,nav->osb[nav->no-1].te))>1.0) {
+        if (nav->no>=nav->nomax) {
+            nmax=nav->nomax<=0?256:nav->nomax*2;
+            if (!(ep=(osb_t *)realloc(nav->osb,sizeof(osb_t)*nmax))) return 0;
+            nav->osb=ep;
+            nav->nomax=nmax;
+        }
+        ep=nav->osb+nav->no++;
+        ep->ts=ts;
+        ep->te=te;
+        ep->idx=nav->ni;
+        ep->num=0;
+    }
+    if (nav->ni>=nav->nimax) {
+        nmax=nav->nimax<=0?16384:nav->nimax*2;
+        if (!(it=(osbi_t *)realloc(nav->osbi,sizeof(osbi_t)*nmax))) return 0;
+        nav->osbi=it;
+        nav->nimax=nmax;
+    }
+    it=nav->osbi+nav->ni++;
+    it->sat=sat;
+    it->code=code;
+    it->type=type;
+    it->bias=bias;
+    nav->osb[nav->no-1].num++;
+    return 1;
+}
+/* lookup single item in sorted osbi_t array ---------------------------------*/
+static int find_osb_item(const osbi_t *items, int num, int sat, uint8_t code,
+                         uint8_t type, double *bias)
+{
+    int lo=0,hi=num-1,mid;
+    uint32_t key=((uint32_t)type<<24)|((uint32_t)sat<<8)|(uint32_t)code,mk;
+
+    while (lo<=hi) {
+        mid=(lo+hi)/2;
+        mk=osbi_key(items+mid);
+        if (mk<key) lo=mid+1;
+        else if (mk>key) hi=mid-1;
+        else {
+            *bias=(double)items[mid].bias;
+            return 1;
+        }
+    }
+    return 0;
+}
+/* candidate fallback codes for same-system, same-frequency lookup -----------*/
+static int osb_fallback_codes(int sys, int frq, uint8_t code, uint8_t *cand)
+{
+    static const uint8_t gps_l1[]={CODE_L1C,CODE_L1W,CODE_L1X,CODE_L1L,CODE_L1S,0};
+    static const uint8_t gps_l2[]={CODE_L2W,CODE_L2X,CODE_L2L,CODE_L2S,CODE_L2C,CODE_L2P,0};
+    static const uint8_t gps_l5[]={CODE_L5X,CODE_L5Q,CODE_L5I,0};
+    static const uint8_t gal_e1[]={CODE_L1X,CODE_L1C,CODE_L1B,0};
+    static const uint8_t gal_e5b[]={CODE_L7X,CODE_L7Q,CODE_L7I,0};
+    static const uint8_t gal_e5a[]={CODE_L5X,CODE_L5Q,CODE_L5I,0};
+    static const uint8_t gal_e6[]={CODE_L6X,CODE_L6C,CODE_L6B,0};
+    static const uint8_t bds_b1i[]={CODE_L2I,CODE_L2Q,CODE_L2X,0};
+    static const uint8_t bds_b2i[]={CODE_L7I,CODE_L7Z,CODE_L7Q,CODE_L7X,CODE_L7D,CODE_L7P,0};
+    static const uint8_t bds_b2a[]={CODE_L5X,CODE_L5P,CODE_L5D,CODE_L5Q,CODE_L5I,0};
+    static const uint8_t bds_b3[]={CODE_L6I,CODE_L6Q,CODE_L6X,0};
+    static const uint8_t bds_b1c[]={CODE_L1X,CODE_L1P,CODE_L1D,CODE_L1C,0};
+    static const uint8_t qzs_l1[]={CODE_L1C,CODE_L1X,CODE_L1L,CODE_L1S,0};
+    static const uint8_t qzs_l2[]={CODE_L2X,CODE_L2L,CODE_L2S,0};
+    static const uint8_t qzs_l5[]={CODE_L5X,CODE_L5Q,CODE_L5I,0};
+    const uint8_t *list=NULL;
+    int i,n=0;
+
+    cand[n++]=code;
+    if      (sys==SYS_GPS) list=frq==0?gps_l1:(frq==1?gps_l2:(frq==2?gps_l5:NULL));
+    else if (sys==SYS_GAL) list=frq==0?gal_e1:(frq==1?gal_e5b:(frq==2?gal_e5a:(frq==3?gal_e6:NULL)));
+    else if (sys==SYS_CMP) list=frq==0?bds_b1i:(frq==1?bds_b3:(frq==2?bds_b1c:(frq==3?bds_b2a:(frq==4?bds_b2i:NULL))));
+    else if (sys==SYS_QZS) list=frq==0?qzs_l1:(frq==1?qzs_l2:(frq==2?qzs_l5:NULL));
+    if (list) {
+        for (i=0;list[i];i++) {
+            if (list[i]!=code) cand[n++]=list[i];
+        }
+    }
+    return n;
+}
+/* lookup OSB bias in time-varying epoch bucket k (handles identical ts) -----*/
+static int find_osb_epoch(const nav_t *nav, int k, int sat, uint8_t code,
+                          uint8_t type, double *bias)
+{
+    int j;
+    for (j=k;j<nav->no&&fabs(timediff(nav->osb[j].ts,nav->osb[k].ts))<1.0;j++) {
+        if (find_osb_item(nav->osbi+nav->osb[j].idx,nav->osb[j].num,
+                          sat,code,type,bias)) return 1;
+    }
+    return 0;
+}
+/* read DCB/OSB parameters from BIA or BSX file ------------------------------
+*    - supports static and time-varying satellite code & phase OSBs plus DSBs
 *-----------------------------------------------------------------------------*/
 static int readbiaf(const char *file, nav_t *nav)
 {
     FILE *fp;
-    double cbias;
-    char buff[256],bias[4]="",svn[4]="",prn[4]="",obs1[4]="",obs2[4];
-    int sat,sys_ix,frq_ix,code1,code2,bias_ix1,bias_ix2,sys;
+    gtime_t ts={0},te={0};
+    double val,scale,freq;
+    char buff[256],bias[4]="",prn[4]="",obs1[4]="",obs2[4]="",unit[8]="";
+    int i,sat,sys_ix,frq_ix,code1,code2,bias_ix1,bias_ix2,sys,type,have_time;
+    int start_no=nav->no;
 
     trace(3,"readbiaf: file=%s\n",file);
 
@@ -476,37 +628,90 @@ static int readbiaf(const char *file, nav_t *nav)
         return 0;
     }
     while (fgets(buff,sizeof(buff),fp)) {
-        if ((int)strlen(buff)<91) continue;
+        if ((int)strlen(buff)<80) continue;
+        if (buff[0]!=' '||
+            (strncmp(buff+1,"OSB ",4)!=0&&strncmp(buff+1,"DSB ",4)!=0)) continue;
+        /* skip station biases where PRN is blank */
         strncpy(bias, buff+1,  3); bias[3] ='\0';
         strncpy(prn,  buff+11, 3); prn[3]  ='\0';
+        if ((sat=satid2no(prn))<=0) continue;
+        /* skip station-specific lines if STATION field non-blank */
+        if (buff[15]!=' ') continue;
+
         strncpy(obs1, buff+25, 3); obs1[3] ='\0';
-        strncpy(obs2, buff+29, 3); obs2[3] ='\0';
-        if (obs1[0]!='C') continue;  /* skip phase biases for now */
-        if ((cbias=str2num(buff,70,21))==0.0) continue;
-        sat=satid2no(prn);
+        strncpy(obs2, buff+30, 3); obs2[3] ='\0';
+        if (obs1[0]!='C'&&obs1[0]!='L') continue;
+        if (sscanf(buff+69,"%lf",&val)!=1) continue;
+
+        type=(obs1[0]=='L')?1:0;
         sys=satsys(sat,NULL);
-        sys_ix=sys2ix(sys);
-        if (sys_ix < 0 || sys_ix >= MAX_BIAS_SYS) continue;
-        if (!(code1=obs2code(&obs1[1]))) continue; /* skip if code not valid */
-        if ((frq_ix=code2idx(sys,code1))<0) continue;
-        if ((bias_ix1=code_bias_ix[sys_ix][code1])<0) continue;
-        if (strcmp(bias,"OSB")==0) {
-            nav->cbias[sat-1][frq_ix][bias_ix1]=cbias*1E-9*CLIGHT; /* ns -> m */
+        if (!(code1=obs2code(&obs1[1]))) continue;
+
+        strncpy(unit,buff+65,4); unit[4]='\0';
+        if (strstr(unit,"cyc")) {
+            freq=sat2freq(sat,(uint8_t)code1,nav);
+            if (freq<=0.0) continue;
+            scale=CLIGHT/freq;
         }
-        else if (strcmp(bias,"DSB")==0) {
-            /* differential signal bias */
-            if (obs1[1]!=obs2[1]) continue; /* skip biases between freqs for now */
-            if (!(code2=obs2code(&obs2[1]))) continue; /* skip if code not valid */
-            if ((bias_ix2=code_bias_ix[sys_ix][code2])<0) continue;
-            if (bias_ix1==0) /* this is ref code */
-                nav->cbias[sat-1][frq_ix][bias_ix2]=-cbias*1E-9*CLIGHT; /* ns -> m */
-            else if (bias_ix2==0) /* this is ref code */
-                nav->cbias[sat-1][frq_ix][bias_ix1]=cbias*1E-9*CLIGHT; /* ns -> m */
+        else {
+            scale=1E-9*CLIGHT; /* ns -> m */
         }
 
+        if (strcmp(bias,"OSB")==0) {
+            have_time=parse_biastime(buff+35,&ts)&&parse_biastime(buff+50,&te);
+            if (have_time&&timediff(te,ts)<=7200.0) {
+                if (!add_osb_dyn(nav,ts,te,(uint16_t)sat,(uint8_t)code1,
+                                 (uint8_t)type,(float)(val*scale))) break;
+            }
+            else {
+                if (!add_osb_static(nav,(uint16_t)sat,(uint8_t)code1,
+                                    (uint8_t)type,(float)(val*scale))) break;
+            }
+            /* keep nav->cbias populated for SPP / legacy callers */
+            if (type==0&&val!=0.0) {
+                sys_ix=sys2ix(sys);
+                frq_ix=code2idx(sys,(uint8_t)code1);
+                if (sys_ix>=0&&sys_ix<MAX_BIAS_SYS&&frq_ix>=0&&frq_ix<NFREQ) {
+                    bias_ix1=code_bias_ix[sys_ix][code1];
+                    if (bias_ix1>=0&&nav->cbias[sat-1][frq_ix][bias_ix1]==0.0) {
+                        nav->cbias[sat-1][frq_ix][bias_ix1]=val*scale;
+                    }
+                }
+            }
+        }
+        else if (strcmp(bias,"DSB")==0&&type==0&&val!=0.0) {
+            if (obs2[0]==' ') {
+                strncpy(obs2,buff+29,3); obs2[3]='\0';
+            }
+            if (obs1[1]!=obs2[1]) continue;
+            if (!(code2=obs2code(&obs2[1]))) continue;
+            sys_ix=sys2ix(sys);
+            if (sys_ix<0||sys_ix>=MAX_BIAS_SYS) continue;
+            if ((frq_ix=code2idx(sys,(uint8_t)code1))<0) continue;
+            if ((bias_ix1=code_bias_ix[sys_ix][code1])<0) continue;
+            if ((bias_ix2=code_bias_ix[sys_ix][code2])<0) continue;
+            if (bias_ix1==0)
+                nav->cbias[sat-1][frq_ix][bias_ix2]=-val*scale;
+            else if (bias_ix2==0)
+                nav->cbias[sat-1][frq_ix][bias_ix1]=val*scale;
+        }
     }
     fclose(fp);
 
+    /* sort epoch table and items inside newly added epochs for O(log N) lookup */
+    for (i=start_no;i<nav->no;i++) {
+        if (nav->osb[i].num>1) {
+            qsort(nav->osbi+nav->osb[i].idx,nav->osb[i].num,sizeof(osbi_t),cmp_osbi);
+        }
+    }
+    if (nav->no>1) {
+        qsort(nav->osb,nav->no,sizeof(osb_t),cmp_osb_ep);
+    }
+    if (nav->nosbs>1) {
+        qsort(nav->osbs,nav->nosbs,sizeof(osbi_t),cmp_osbi);
+    }
+    trace(2,"readbiaf: dyn_ep=%d dyn_items=%d static_items=%d\n",
+          nav->no,nav->ni,nav->nosbs);
     return 1;
 }
 /* read DCB parameters ---------------------------------------------------------
@@ -550,6 +755,254 @@ extern int readdcb(const char *file, nav_t *nav, const sta_t *sta)
     for (i=0;i<MAXEXFILE;i++) free(efiles[i]);
 
     return dcb_ok;
+}
+/* lookup satellite observable-specific signal bias (OSB) --------------------
+* args   : nav_t  *nav        I   navigation data
+*          gtime_t time       I   epoch time (GPST)
+*          int    sat         I   satellite number
+*          int    code        I   observation code (CODE_???)
+*          int    mode        I   bias mode (0:code, 1:phase)
+*          double *bias       O   bias value (m)
+* return : status (1:found, 0:not found)
+*-----------------------------------------------------------------------------*/
+extern int osbbias(const nav_t *nav, gtime_t time, int sat, int code, int mode,
+                   double *bias)
+{
+    uint8_t cand[16],type=(uint8_t)(mode?1:0);
+    int i,nc,sys,frq,lo,hi,mid,k0,k1;
+    double b0,b1,dt,span,alpha;
+
+    *bias=0.0;
+    if (!nav||sat<=0||sat>MAXSAT||code<=0) return 0;
+    sys=satsys(sat,NULL);
+    frq=code2idx(sys,(uint8_t)code);
+    if (frq<0) return 0;
+    nc=osb_fallback_codes(sys,frq,(uint8_t)code,cand);
+
+    /* 1. time-varying OSB table */
+    if (nav->no>0&&nav->osb&&nav->osbi) {
+        lo=0; hi=nav->no-1;
+        while (lo<hi) {
+            mid=(lo+hi+1)/2;
+            if (timediff(nav->osb[mid].ts,time)<=0.0) lo=mid;
+            else hi=mid-1;
+        }
+        /* advance/backtrack across duplicate ts buckets so k0 is start of group */
+        k0=lo;
+        while (k0>0&&fabs(timediff(nav->osb[k0-1].ts,nav->osb[k0].ts))<1.0) k0--;
+
+        if (timediff(time,nav->osb[k0].ts)>=-300.0&&
+            timediff(time,nav->osb[k0].te)<=300.0) {
+            k1=k0;
+            while (k1<nav->no&&fabs(timediff(nav->osb[k1].ts,nav->osb[k0].ts))<1.0) k1++;
+
+            dt=timediff(time,nav->osb[k0].ts);
+            for (i=0;i<nc;i++) {
+                if (find_osb_epoch(nav,k0,sat,cand[i],type,&b0)) {
+                    /* linear interp between epochs only for high-rate phase inside span */
+                    if (type==1&&dt>1E-3&&k1<nav->no&&
+                        (span=timediff(nav->osb[k1].ts,nav->osb[k0].ts))>1.0&&
+                        span<=300.0&&dt<=span+1E-3&&
+                        find_osb_epoch(nav,k1,sat,cand[i],type,&b1)&&
+                        fabs(b1-b0)<1.0) {
+                        alpha=dt/span;
+                        *bias=(1.0-alpha)*b0+alpha*b1;
+                    }
+                    else {
+                        *bias=b0;
+                    }
+                    return 1;
+                }
+            }
+        }
+        /* if time is slightly before first epoch, check epoch 0 within 300s */
+        if (k0==0&&fabs(timediff(time,nav->osb[0].ts))<=300.0) {
+            for (i=0;i<nc;i++) {
+                if (find_osb_epoch(nav,0,sat,cand[i],type,bias)) return 1;
+            }
+        }
+    }
+
+    /* 2. static daily/multi-day OSB table */
+    if (nav->nosbs>0&&nav->osbs) {
+        for (i=0;i<nc;i++) {
+            if (find_osb_item(nav->osbs,nav->nosbs,sat,cand[i],type,bias)) return 1;
+        }
+    }
+    return 0;
+}
+/* read single ORBEX attitude file -------------------------------------------*/
+static int cmp_obx(const void *p1, const void *p2)
+{
+    double dt=timediff(((const obx_t *)p1)->time,((const obx_t *)p2)->time);
+    return fabs(dt)<=1E-6?0:(dt<0.0?-1:1);
+}
+static int readobxf(const char *file, nav_t *nav)
+{
+    FILE *fp;
+    gtime_t time={0};
+    obx_t *p;
+    double q0,q1,q2,q3,qn;
+    char buff[256],prn[4]="";
+    int in_data=0,ep_idx=-1,sat,nf,nmax,nread=0;
+
+    trace(3,"readobxf: file=%s\n",file);
+
+    if (!(fp=fopen(file,"r"))) {
+        trace(2,"ORBEX file open error: %s\n",file);
+        return 0;
+    }
+    while (fgets(buff,sizeof(buff),fp)) {
+        if (strncmp(buff,"+EPHEMERIS/DATA",15)==0) {in_data=1; continue;}
+        if (strncmp(buff,"-EPHEMERIS/DATA",15)==0) break;
+        if (!in_data) continue;
+
+        if (strncmp(buff,"## ",3)==0) {
+            if (str2time(buff,3,28,&time)) continue;
+            if (nav->nobx>0&&fabs(timediff(time,nav->obx[nav->nobx-1].time))<1E-3) {
+                ep_idx=nav->nobx-1;
+            }
+            else {
+                if (nav->nobx>=nav->nobxmax) {
+                    nmax=nav->nobxmax<=0?512:nav->nobxmax*2;
+                    if (!(p=(obx_t *)realloc(nav->obx,sizeof(obx_t)*nmax))) break;
+                    nav->obx=p;
+                    nav->nobxmax=nmax;
+                }
+                ep_idx=nav->nobx++;
+                memset(nav->obx+ep_idx,0,sizeof(obx_t));
+                nav->obx[ep_idx].time=time;
+            }
+        }
+        else if (ep_idx>=0&&strncmp(buff," ATT ",5)==0) {
+            strncpy(prn,buff+5,3); prn[3]='\0';
+            if ((sat=satid2no(prn))<=0||sat>MAXSAT) continue;
+            if (sscanf(buff+8,"%d %lf %lf %lf %lf",&nf,&q0,&q1,&q2,&q3)<5) continue;
+            qn=sqrt(q0*q0+q1*q1+q2*q2+q3*q3);
+            if (qn<=0.0) continue;
+            nav->obx[ep_idx].q[sat-1][0]=(float)(q0/qn);
+            nav->obx[ep_idx].q[sat-1][1]=(float)(q1/qn);
+            nav->obx[ep_idx].q[sat-1][2]=(float)(q2/qn);
+            nav->obx[ep_idx].q[sat-1][3]=(float)(q3/qn);
+            nav->obx[ep_idx].valid[sat-1]=1;
+            nread++;
+        }
+    }
+    fclose(fp);
+    if (nav->nobx>1) {
+        qsort(nav->obx,nav->nobx,sizeof(obx_t),cmp_obx);
+    }
+    trace(2,"readobxf: epochs=%d att_records=%d\n",nav->nobx,nread);
+    return nread>0;
+}
+/* read ORBEX satellite attitude file(s) -------------------------------------
+* args   : char   *file       I   ORBEX file path (wild-card * expanded)
+*          nav_t  *nav        IO  navigation data
+* return : status (1:ok, 0:error)
+*-----------------------------------------------------------------------------*/
+extern int readobx(const char *file, nav_t *nav)
+{
+    int i,n,ok=0;
+    char *efiles[MAXEXFILE]={0};
+
+    trace(3,"readobx: file=%s\n",file);
+    if (!file||!file[0]) return 0;
+
+    for (i=0;i<MAXEXFILE;i++) {
+        if (!(efiles[i]=(char *)malloc(1024))) {
+            for (i--;i>=0;i--) free(efiles[i]);
+            return 0;
+        }
+    }
+    n=expath(file,efiles,MAXEXFILE);
+    for (i=0;i<n;i++) {
+        if (strstr(efiles[i],".OBX")||strstr(efiles[i],".obx")) {
+            if (readobxf(efiles[i],nav)) ok=1;
+        }
+    }
+    for (i=0;i<MAXEXFILE;i++) free(efiles[i]);
+    return ok;
+}
+/* satellite body axes from ORBEX attitude quaternions (SLERP) ---------------
+* args   : gtime_t time       I   epoch time (GPST)
+*          int    sat         I   satellite number
+*          nav_t  *nav        I   navigation data
+*          double *exs,*eys,*ezs O satellite body frame unit vectors in ECEF
+* return : status (1:ok, 0:unavailable)
+*-----------------------------------------------------------------------------*/
+extern int satquat(gtime_t time, int sat, const nav_t *nav, double *exs,
+                   double *eys, double *ezs)
+{
+    int i,lo,hi,mid,k0=-1,k1=-1;
+    double span,t,d,theta,sinth,w0,w1,q[4],qa[4],qb[4],qn;
+
+    if (!nav||nav->nobx<=0||!nav->obx||sat<=0||sat>MAXSAT) return 0;
+
+    lo=0; hi=nav->nobx-1;
+    while (lo<hi) {
+        mid=(lo+hi+1)/2;
+        if (timediff(nav->obx[mid].time,time)<=0.0) lo=mid;
+        else hi=mid-1;
+    }
+    if (nav->obx[lo].valid[sat-1]&&fabs(timediff(time,nav->obx[lo].time))<=900.0) k0=lo;
+    if (lo+1<nav->nobx&&nav->obx[lo+1].valid[sat-1]&&
+        fabs(timediff(nav->obx[lo+1].time,time))<=900.0) k1=lo+1;
+
+    if (k0>=0&&k1>=0&&k0!=k1&&fabs(timediff(time,nav->obx[k0].time))>1E-3&&
+        (span=timediff(nav->obx[k1].time,nav->obx[k0].time))>1E-3&&span<=900.0) {
+        t=timediff(time,nav->obx[k0].time)/span;
+        if (t<0.0) t=0.0; else if (t>1.0) t=1.0;
+        for (i=0;i<4;i++) {
+            qa[i]=nav->obx[k0].q[sat-1][i];
+            qb[i]=nav->obx[k1].q[sat-1][i];
+        }
+        d=qa[0]*qb[0]+qa[1]*qb[1]+qa[2]*qb[2]+qa[3]*qb[3];
+        if (d<0.0) {
+            d=-d;
+            for (i=0;i<4;i++) qb[i]=-qb[i];
+        }
+        if (d>0.9995) {
+            w0=1.0-t; w1=t;
+        }
+        else {
+            theta=acos(d);
+            sinth=sin(theta);
+            w0=sin((1.0-t)*theta)/sinth;
+            w1=sin(t*theta)/sinth;
+        }
+        for (i=0;i<4;i++) q[i]=w0*qa[i]+w1*qb[i];
+    }
+    else if (k0>=0&&fabs(timediff(time,nav->obx[k0].time))<=300.0) {
+        for (i=0;i<4;i++) q[i]=nav->obx[k0].q[sat-1][i];
+    }
+    else if (k1>=0&&fabs(timediff(nav->obx[k1].time,time))<=300.0) {
+        for (i=0;i<4;i++) q[i]=nav->obx[k1].q[sat-1][i];
+    }
+    else {
+        return 0;
+    }
+
+    qn=sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
+    if (qn<=0.0) return 0;
+    for (i=0;i<4;i++) q[i]/=qn;
+
+    /* scalar-first quaternion (ITRF -> body): rotation matrix rows = body axes */
+    if (exs) {
+        exs[0]=q[0]*q[0]+q[1]*q[1]-q[2]*q[2]-q[3]*q[3];
+        exs[1]=2.0*(q[1]*q[2]-q[0]*q[3]);
+        exs[2]=2.0*(q[1]*q[3]+q[0]*q[2]);
+    }
+    if (eys) {
+        eys[0]=2.0*(q[1]*q[2]+q[0]*q[3]);
+        eys[1]=q[0]*q[0]-q[1]*q[1]+q[2]*q[2]-q[3]*q[3];
+        eys[2]=2.0*(q[2]*q[3]-q[0]*q[1]);
+    }
+    if (ezs) {
+        ezs[0]=2.0*(q[1]*q[3]-q[0]*q[2]);
+        ezs[1]=2.0*(q[2]*q[3]+q[0]*q[1]);
+        ezs[2]=q[0]*q[0]-q[1]*q[1]-q[2]*q[2]+q[3]*q[3];
+    }
+    return 1;
 }
 /* polynomial interpolation by Neville's algorithm ---------------------------*/
 static double interppol(const double *x, double *y, int n)
@@ -732,14 +1185,73 @@ extern int pephclk(gtime_t time, int sat, const nav_t *nav, double *dts, double 
 *            GPS/QZSS : L1-L2
 *            GLONASS  : G1-G2
 *            Galileo  : E1-E5b
-*            BDS      : B1I-B2I
+*            BDS      : B1I-B3I
 *            NavIC    : L5-S
+*-----------------------------------------------------------------------------*/
+/* satellite body-fixed coordinate axes in ECEF ----------------------------*/
+static int sat_body_axes(gtime_t time, const double *rs, int sat,
+                         const nav_t *nav, double *ex, double *ey, double *ez)
+{
+    double es[3],r[3],rsun[3],gmst,erpv[5]={0};
+    int i;
+
+    if (nav&&nav->nobx>0&&satquat(time,sat,nav,ex,ey,ez)) {
+        return 1;
+    }
+    sunmoonpos(gpst2utc(time),erpv,rsun,NULL,&gmst);
+    for (i=0;i<3;i++) r[i]=-rs[i];
+    if (!normv3(r,ez)) return 0;
+    for (i=0;i<3;i++) r[i]=rsun[i]-rs[i];
+    if (!normv3(r,es)) return 0;
+    cross3(ez,es,r);
+    if (!normv3(r,ey)) return 0;
+    cross3(ey,ez,ex);
+    return 1;
+}
+/* per-frequency satellite antenna phase center offset in ECEF ---------------
+* args   : gtime_t time       I   time (gpst)
+*          double *rs         I   satellite position (ecef) (m)
+*          int    sat         I   satellite number
+*          int    frq         I   frequency index (0..NFREQ-1)
+*          nav_t  *nav        I   navigation data
+*          double *dant       O   satellite antenna PCO vector in ECEF (m)
+* return : status (1:ok, 0:error/unavailable)
+*-----------------------------------------------------------------------------*/
+extern int satantpco(gtime_t time, const double *rs, int sat, int frq,
+                     const nav_t *nav, double *dant)
+{
+    const pcv_t *pcv;
+    double ex[3],ey[3],ez[3];
+    int i;
+
+    dant[0]=dant[1]=dant[2]=0.0;
+    if (!nav||sat<=0||sat>MAXSAT||frq<0||frq>=NFREQ) return 0;
+    pcv=nav->pcvs+sat-1;
+    if (pcv->off[frq][0]==0.0&&pcv->off[frq][1]==0.0&&pcv->off[frq][2]==0.0) {
+        return 0;
+    }
+    if (!sat_body_axes(time,rs,sat,nav,ex,ey,ez)) return 0;
+    for (i=0;i<3;i++) {
+        dant[i]=pcv->off[frq][0]*ex[i]+pcv->off[frq][1]*ey[i]+pcv->off[frq][2]*ez[i];
+    }
+    return 1;
+}
+/* satellite antenna phase center offset ---------------------------------------
+* compute satellite antenna phase center offset in ecef
+* args   : gtime_t time       I   time (gpst)
+*          double *rs         I   satellite position and velocity (ecef) (m|m/s)
+*          int    sat         I   satellite number
+*          nav_t  *nav        I   navigation data
+*          double *dant       O   satellite antenna phase center offset (ecef) (m)
+* return : none
+* notes  : iono-free LC of L1/L2 (GPS/QZS), G1/G2 (GLO), E1/E5b (GAL),
+*          B1I/B3I (BDS), L5/S (IRNSS)
 *-----------------------------------------------------------------------------*/
 extern void satantoff(gtime_t time, const double *rs, int sat, const nav_t *nav,
                       double *dant)
 {
     const pcv_t *pcv=nav->pcvs+sat-1;
-    double ex[3],ey[3],ez[3],es[3],r[3],rsun[3],gmst,erpv[5]={0},freq[2];
+    double ex[3],ey[3],ez[3],freq[2];
     double C1,C2,dant1,dant2;
     int i,sys;
 
@@ -748,17 +1260,7 @@ extern void satantoff(gtime_t time, const double *rs, int sat, const nav_t *nav,
 
     dant[0]=dant[1]=dant[2]=0.0;
 
-    /* sun position in ecef */
-    sunmoonpos(gpst2utc(time),erpv,rsun,NULL,&gmst);
-
-    /* unit vectors of satellite fixed coordinates */
-    for (i=0;i<3;i++) r[i]=-rs[i];
-    if (!normv3(r,ez)) return;
-    for (i=0;i<3;i++) r[i]=rsun[i]-rs[i];
-    if (!normv3(r,es)) return;
-    cross3(ez,es,r);
-    if (!normv3(r,ey)) return;
-    cross3(ey,ez,ex);
+    if (!sat_body_axes(time,rs,sat,nav,ex,ey,ez)) return;
 
     /* iono-free LC coefficients */
     sys=satsys(sat,NULL);
@@ -774,9 +1276,9 @@ extern void satantoff(gtime_t time, const double *rs, int sat, const nav_t *nav,
         freq[0]=FREQL1;
         freq[1]=FREQE5b;
     }
-    else if (sys==SYS_CMP) { /* B1I-B2I */
+    else if (sys==SYS_CMP) { /* B1I-B3I */
         freq[0]=FREQ1_CMP;
-        freq[1]=FREQ2_CMP;
+        freq[1]=FREQ3_CMP;
     }
     else if (sys==SYS_IRN) { /* L5-S */
         freq[0]=FREQL5;

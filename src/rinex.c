@@ -718,6 +718,21 @@ static int readrnxh(FILE *fp, double *ver, char *type, int *sys, int *tsys,
             continue;
         }
         else if (strstr(label,"COMMENT")) {
+            if (*type=='C'&&nav&&strncmp(buff,"WL ",3)==0) {
+                char prn[4]="";
+                double ep[6]={0},wl=0.0;
+                int sat,nval=0;
+                strncpy(prn,buff+3,3); prn[3]='\0';
+                if ((sat=satid2no(prn))>0&&sat<=MAXSAT) {
+                    if (sscanf(buff+6,"%lf %lf %lf %lf %lf %lf %d %lf",
+                               &ep[0],&ep[1],&ep[2],&ep[3],&ep[4],&ep[5],
+                               &nval,&wl)>=8||
+                        sscanf(buff+6,"%lf",&wl)==1) {
+                        nav->wl_bias[sat-1]=wl;
+                        nav->wl_valid[sat-1]=1;
+                    }
+                }
+            }
             continue;
         }
         switch (*type) { /* file type */

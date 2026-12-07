@@ -451,6 +451,7 @@ extern "C" {
 #define ARMODE_CONT 1                   /* AR mode: continuous */
 #define ARMODE_INST 2                   /* AR mode: instantaneous */
 #define ARMODE_FIXHOLD 3                /* AR mode: fix and hold */
+#define ARMODE_PPPAR 4                  /* AR mode: PPP-AR */
 
 #define GLO_ARMODE_OFF  0               /* GLO AR mode: off */
 #define GLO_ARMODE_ON 1                 /* GLO AR mode: on */
@@ -711,6 +712,24 @@ typedef struct {        /* precise clock type */
     float  std[MAXSAT][1]; /* satellite clock std (s) */
 } pclk_t;
 
+typedef struct {        /* OSB item type */
+    uint16_t sat;       /* satellite number (1..MAXSAT) */
+    uint8_t  code;      /* obs code (CODE_xxx) */
+    uint8_t  type;      /* bias type (0:code, 1:phase) */
+    float    bias;      /* observable-specific signal bias (m) */
+} osbi_t;
+
+typedef struct {        /* OSB epoch index type */
+    gtime_t ts,te;      /* bias validity start/end time (GPST) */
+    int idx,num;        /* start index and count in osbi */
+} osb_t;
+
+typedef struct {        /* ORBEX satellite attitude record */
+    gtime_t time;       /* epoch time (GPST) */
+    float   q[MAXSAT][4]; /* scalar-first quaternion {q0,q1,q2,q3} (ITRF->body) */
+    uint8_t valid[MAXSAT]; /* valid flag (0:invalid, 1:valid) */
+} obx_t;
+
 typedef struct {        /* SBAS ephemeris type */
     int sat;            /* satellite number */
     gtime_t t0;         /* reference epoch time (GPST) */
@@ -868,6 +887,10 @@ typedef struct {        /* navigation data type */
     int nc,ncmax;       /* number of precise clock */
     int na,namax;       /* number of almanac data */
     int nt,ntmax;       /* number of tec grid data */
+    int no,nomax;       /* number of OSB epoch indices */
+    int ni,nimax;       /* number of time-varying OSB entries */
+    int nosbs,nosbsmax; /* number of static OSB entries */
+    int nobx,nobxmax;   /* number of ORBEX attitude epochs */
     eph_t *eph;         /* GPS/QZS/GAL/BDS/IRN ephemeris */
     geph_t *geph;       /* GLONASS ephemeris */
     seph_t *seph;       /* SBAS ephemeris */
@@ -875,6 +898,12 @@ typedef struct {        /* navigation data type */
     pclk_t *pclk;       /* precise clock */
     alm_t *alm;         /* almanac data */
     tec_t *tec;         /* tec grid data */
+    osb_t *osb;         /* time-varying OSB epoch table */
+    osbi_t *osbi;       /* time-varying OSB items */
+    osbi_t *osbs;       /* static OSB items */
+    obx_t *obx;         /* ORBEX attitude quaternions */
+    double wl_bias[MAXSAT]; /* wide-lane satellite fractional bias from CLK header (cycles) */
+    uint8_t wl_valid[MAXSAT]; /* wide-lane bias valid flag */
     erp_t  erp;         /* earth rotation parameters */
     double utc_gps[8];  /* GPS delta-UTC parameters {A0,A1,Tot,WNt,dt_LS,WN_LSF,DN,dt_LSF} */
     double utc_glo[8];  /* GLONASS UTC time parameters {tau_C,tau_GPS} */
@@ -1138,6 +1167,7 @@ typedef struct {        /* file options type */
     char dcb    [MAXSTRPATH]; /* dcb data file */
     char eop    [MAXSTRPATH]; /* eop data file */
     char blq    [MAXSTRPATH]; /* ocean tide loading blq file */
+    char obx    [MAXSTRPATH]; /* ORBEX attitude file */
     char tempdir[MAXSTRPATH]; /* ftp/http temporary directory */
     char geexe  [MAXSTRPATH]; /* google earth exec file */
     char solstat[MAXSTRPATH]; /* solution statistics file */
@@ -1674,6 +1704,13 @@ EXPORT int  getseleph(int sys);
 EXPORT void readsp3(const char *file, nav_t *nav, int opt);
 EXPORT int  readsap(const char *file, gtime_t time, nav_t *nav);
 EXPORT int  readdcb(const char *file, nav_t *nav, const sta_t *sta);
+EXPORT int  readobx(const char *file, nav_t *nav);
+EXPORT int  osbbias(const nav_t *nav, gtime_t time, int sat, int code, int mode,
+                    double *bias);
+EXPORT int  satquat(gtime_t time, int sat, const nav_t *nav, double *exs,
+                    double *eys, double *ezs);
+EXPORT int  satantpco(gtime_t time, const double *rs, int sat, int frq,
+                      const nav_t *nav, double *dant);
 EXPORT double code2bias(const nav_t *nav, int sys, int sat, int code, int mode);
 /*EXPORT int  readfcb(const char *file, nav_t *nav);*/
 EXPORT void alm2pos(gtime_t time, const alm_t *alm, double *rs, double *dts);

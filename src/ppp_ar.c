@@ -199,6 +199,9 @@ static void update_mw(rtk_t *rtk, const obsd_t *obs, int n, const int *exc,
             }
         }
         antmodel(opt->pcvr,opt->antdel[0],azel+i*2,opt->posopt[1],dantr);
+        for (k=1;k<opt->nf&&k<NFREQ;k++) {
+            if (freq[k]>1.45E9) dantr[k]=dantr[0];
+        }
 
         ambc=rtk->ambc+sat-1;
 
@@ -263,7 +266,8 @@ static int form_sd_pairs(const rtk_t *rtk, const double *x, const double *P,
                 ib=IB(cand[i].sat,0,opt);
                 std_amb=SQRT(P[ib+ib*nx]);
                 if (std_amb>5.0) continue;
-                score=cand[i].el+(cand[i].lock>5?0.1:0.0)+(cand[i].has_ewl?0.05:0.0);
+                score=cand[i].el+(cand[i].lock>5?0.1:0.0)+(cand[i].has_ewl?0.05:0.0)
+                     +(rtk->ambc[cand[i].sat-1].n[0]>=3?0.2:0.0)-cand[i].mw_std;
                 if (score>best_score) {
                     best_score=score;
                     ref=i;
@@ -329,16 +333,72 @@ static int form_sd_pairs(const rtk_t *rtk, const double *x, const double *P,
     }
     return nsd;
 }
+/* build EWL+WL constrained state (xw, Pw) over currently active SD pairs ----*/
+static int apply_ewl_wl(const ar_sd_t *sd, int nsd, int nx,
+                        const double *x, const double *P,
+                        double *xw, double *Pw,
+                        double *Hw, double *vw, double *Rw)
+{
+    int j,nw=0,nv=0;
+    double lam1,lam2,lam3;
+
+    matcpy(xw,x,nx,1);
+    matcpy(Pw,P,nx,nx);
+    for (j=0;j<nsd;j++) {
+        if (!sd[j].active) continue;
+        nw+=sd[j].has_ewl?2:1;
+    }
+    if (nw<=0) return 0;
+
+    memset(Hw,0,sizeof(double)*nx*nw);
+    memset(Rw,0,sizeof(double)*nw*nw);
+
+    for (j=0;j<nsd;j++) {
+        if (!sd[j].active) continue;
+        lam1=CLIGHT/sd[j].freq1;
+        lam2=CLIGHT/sd[j].freq2;
+        vw[nv]=(double)sd[j].n_wl-((xw[sd[j].ib_i0]-xw[sd[j].ib_r0])/lam1
+                                  -(xw[sd[j].ib_i1]-xw[sd[j].ib_r1])/lam2);
+        Hw[sd[j].ib_i0+nv*nx]= 1.0/lam1;
+        Hw[sd[j].ib_r0+nv*nx]=-1.0/lam1;
+        Hw[sd[j].ib_i1+nv*nx]=-1.0/lam2;
+        Hw[sd[j].ib_r1+nv*nx]= 1.0/lam2;
+        Rw[nv+nv*nw]=SQR(0.003);
+        nv++;
+
+        if (sd[j].has_ewl) {
+            int ib_ia=sd[j].ewl_fa?sd[j].ib_i1:sd[j].ib_i0;
+            int ib_ra=sd[j].ewl_fa?sd[j].ib_r1:sd[j].ib_r0;
+            double lame_a=sd[j].ewl_fa?lam2:lam1;
+            lam3=CLIGHT/sd[j].freq3;
+            vw[nv]=(double)sd[j].n_ewl-((xw[ib_ia]-xw[ib_ra])/lame_a
+                                       -(xw[sd[j].ib_i2]-xw[sd[j].ib_r2])/lam3);
+            Hw[ib_ia+nv*nx]= 1.0/lame_a;
+            Hw[ib_ra+nv*nx]=-1.0/lame_a;
+            Hw[sd[j].ib_i2+nv*nx]=-1.0/lam3;
+            Hw[sd[j].ib_r2+nv*nx]= 1.0/lam3;
+            Rw[nv+nv*nw]=SQR(0.003);
+            nv++;
+        }
+    }
+    return filter(xw,Pw,Hw,vw,Rw,nx,nw)==0;
+}
 /* shared LAMBDA + Leave-One-Out Partial Ambiguity Resolution engine ----------*/
 static int par_lambda_resolve(ar_sd_t *sd, int nsd, int min_par,
                               double thres_ratio, int nx,
-                              const double *x_src, const double *P_src,
-                              int is_iflc, int *act_idx, double *F_out)
+                              const double *x_orig, const double *P_orig,
+                              double *xw, double *Pw,
+                              double *Hw, double *vw, double *Rw,
+                              int is_iflc, int *act_idx, double *F_out,
+                              double *ratio_out, double *s0_out)
 {
     int i,j,k,p,q,nb=0,info=0,iter,drop_idx,fixed=0;
     double *a=mat(nsd,1),*Q=mat(nsd,nsd),*F=mat(nsd,2),s[2]={0};
     double lam_j,lam_k,cov,worst_score,sc,sinel;
+    const double *x_src,*P_src;
 
+    if (ratio_out) *ratio_out=0.0;
+    if (s0_out) *s0_out=0.0;
     if (!a||!Q||!F) {
         free(a); free(Q); free(F);
         return 0;
@@ -350,6 +410,16 @@ static int par_lambda_resolve(ar_sd_t *sd, int nsd, int min_par,
             if (sd[i].active) act_idx[nb++]=i;
         }
         if (nb<min_par) break;
+
+        if (is_iflc) {
+            x_src=x_orig;
+            P_src=P_orig;
+        }
+        else {
+            if (!apply_ewl_wl(sd,nsd,nx,x_orig,P_orig,xw,Pw,Hw,vw,Rw)) break;
+            x_src=xw;
+            P_src=Pw;
+        }
 
         for (j=0;j<nb;j++) {
             p=act_idx[j];
@@ -372,10 +442,13 @@ static int par_lambda_resolve(ar_sd_t *sd, int nsd, int min_par,
             }
         }
         if (!(info=lambda(nb,2,a,Q,F,s))) {
+            double rat=s[0]>0.0?s[1]/s[0]:0.0;
             trace(3,"ppp_ar par iter=%d nb=%d ratio=%.2f s0=%.4f s1=%.4f\n",
-                  iter,nb,s[0]>0.0?s[1]/s[0]:0.0,s[0],s[1]);
-            if (s[0]>0.0&&s[1]/s[0]>=thres_ratio) {
+                  iter,nb,rat,s[0],s[1]);
+            if (s[0]>0.0&&rat>=thres_ratio&&s[0]<=MAX(12.0,2.5*nb)) {
                 for (j=0;j<nb;j++) F_out[j]=F[j];
+                if (ratio_out) *ratio_out=rat;
+                if (s0_out) *s0_out=s[0];
                 fixed=1;
                 break;
             }
@@ -452,8 +525,11 @@ static int resolve_iflc(rtk_t *rtk, ar_sd_t *sd, int nsd, int minfixsats,
         return 0;
     }
 
-    nb=par_lambda_resolve(sd,nsd,min_par,thres_ratio,nx,x,P,1,act_idx,F);
+    double ratio=0.0,s0=0.0;
+    nb=par_lambda_resolve(sd,nsd,min_par,thres_ratio,nx,x,P,NULL,NULL,NULL,NULL,NULL,
+                          1,act_idx,F,&ratio,&s0);
     if (nb>=min_par) {
+        rtk->sol.ratio=(float)MIN(ratio,999.9);
         for (j=0;j<nb;j++) {
             p=act_idx[j];
             dB_fix=sd[p].lam_nl*ROUND(F[j])+sd[p].c_wl*sd[p].n_wl;
@@ -481,10 +557,10 @@ static int resolve_iflc(rtk_t *rtk, ar_sd_t *sd, int nsd, int minfixsats,
 static int resolve_est(rtk_t *rtk, ar_sd_t *sd, int nsd, int minfixsats,
                        double thres_ratio, double *x, double *P)
 {
-    int j,p,nb,nx=rtk->nx,nv,nw,max_nv,min_par,n_ewl_cnt=0;
+    int j,p,nb,nx=rtk->nx,nv,max_nv,min_par;
     int *act_idx;
     double *xw,*Pw,*Hw,*vw,*Rw,*F;
-    double lam1,lam2,lam3,n1_fix,n2_fix,n3_fix;
+    double lam1,lam2,lam3,n1_fix,n2_fix,n3_fix,ratio=0.0,s0=0.0;
 
     min_par=calc_min_par(nsd,minfixsats);
     if (nsd<min_par) return 0;
@@ -499,50 +575,13 @@ static int resolve_est(rtk_t *rtk, ar_sd_t *sd, int nsd, int minfixsats,
         return 0;
     }
 
-    /* Stage 1: build EWL (1,2) + WL (0,f2) constraints into temporary filter */
-    matcpy(xw,x,nx,1);
-    matcpy(Pw,P,nx,nx);
-    for (j=0;j<nsd;j++) if (sd[j].has_ewl) n_ewl_cnt++;
-    nw=nsd+n_ewl_cnt;
-
-    nv=0;
-    for (j=0;j<nsd;j++) {
-        lam1=CLIGHT/sd[j].freq1;
-        lam2=CLIGHT/sd[j].freq2;
-        vw[nv]=(double)sd[j].n_wl-((xw[sd[j].ib_i0]-xw[sd[j].ib_r0])/lam1
-                                  -(xw[sd[j].ib_i1]-xw[sd[j].ib_r1])/lam2);
-        Hw[sd[j].ib_i0+nv*nx]= 1.0/lam1;
-        Hw[sd[j].ib_r0+nv*nx]=-1.0/lam1;
-        Hw[sd[j].ib_i1+nv*nx]=-1.0/lam2;
-        Hw[sd[j].ib_r1+nv*nx]= 1.0/lam2;
-        Rw[nv+nv*nw]=SQR(0.03);
-        nv++;
-
-        if (sd[j].has_ewl) {
-            int ib_ia=sd[j].ewl_fa?sd[j].ib_i1:sd[j].ib_i0;
-            int ib_ra=sd[j].ewl_fa?sd[j].ib_r1:sd[j].ib_r0;
-            double lame_a=sd[j].ewl_fa?lam2:lam1;
-            lam3=CLIGHT/sd[j].freq3;
-            vw[nv]=(double)sd[j].n_ewl-((xw[ib_ia]-xw[ib_ra])/lame_a
-                                       -(xw[sd[j].ib_i2]-xw[sd[j].ib_r2])/lam3);
-            Hw[ib_ia+nv*nx]= 1.0/lame_a;
-            Hw[ib_ra+nv*nx]=-1.0/lame_a;
-            Hw[sd[j].ib_i2+nv*nx]=-1.0/lam3;
-            Hw[sd[j].ib_r2+nv*nx]= 1.0/lam3;
-            Rw[nv+nv*nw]=SQR(0.02);
-            nv++;
-        }
-    }
-    if (filter(xw,Pw,Hw,vw,Rw,nx,nw)) {
-        free(act_idx); free(xw); free(Pw); free(Hw); free(vw); free(Rw); free(F);
-        return 0;
-    }
-
-    /* Stage 2: solve SD N1 on EWL+WL-constrained covariance using LAMBDA + PAR */
-    nb=par_lambda_resolve(sd,nsd,min_par,thres_ratio,nx,xw,Pw,0,act_idx,F);
+    /* Stage 1 + Stage 2: build EWL+WL on active subset and solve SD N1 via LAMBDA + LOO PAR */
+    nb=par_lambda_resolve(sd,nsd,min_par,thres_ratio,nx,x,P,xw,Pw,Hw,vw,Rw,
+                          0,act_idx,F,&ratio,&s0);
 
     /* Stage 3: constrain N1, N_f2 = N1-N_wl, and N3 = N1-N_wl-N_ewl on x, P */
     if (nb>=min_par) {
+        rtk->sol.ratio=(float)MIN(ratio,999.9);
         int n_ewl_act=0;
         for (j=0;j<nb;j++) if (sd[act_idx[j]].has_ewl) n_ewl_act++;
         nv=2*nb+n_ewl_act;
@@ -591,7 +630,8 @@ static int resolve_est(rtk_t *rtk, ar_sd_t *sd, int nsd, int minfixsats,
                     rtk->ssat[sd[p].sat_r-1].fix[2]=2;
                 }
             }
-            trace(3,"ppp_ar est fixed: nsd=%d nb=%d n_ewl=%d\n",nsd,nb,n_ewl_act);
+            trace(3,"ppp_ar est fixed: nsd=%d nb=%d n_ewl=%d ratio=%.2f s0=%.3f\n",
+                  nsd,nb,n_ewl_act,ratio,s0);
         }
         else {
             nb=0;

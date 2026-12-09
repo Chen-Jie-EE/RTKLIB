@@ -1460,8 +1460,8 @@ static int filter_(const double *x, const double *P, const double *H,
                    const double *v, const double *R, int n, int m,
                    double *xp, double *Pp)
 {
-    double *F=mat(n,m),*Q=mat(m,m),*K=mat(n,m),*I=eye(n);
-    int info;
+    double *F=mat(n,m),*Q=mat(m,m),*K=mat(n,m),*I=eye(n),*IP=mat(n,n),*KR=mat(n,m);
+    int i,j,info;
 
     matcpy(Q,R,m,m);
     matcpy(xp,x,n,1);
@@ -1470,10 +1470,17 @@ static int filter_(const double *x, const double *P, const double *H,
     if (!(info=matinv(Q,m))) {
         matmul("NN",n,m,m,F,Q,K);   /* K=P*H*Q^-1 */
         matmulp("NN",n,1,m,K,v,xp);  /* xp=x+K*v */
-        matmulm("NT",n,n,m,K,H,I);  /* Pp=(I-K*H')*P */
-        matmul("NN",n,n,n,I,P,Pp);
+        matmulm("NT",n,n,m,K,H,I);  /* I=I-K*H' */
+        matmul("NN",n,n,n,I,P,IP);  /* IP=(I-K*H')*P */
+        matmul("NT",n,n,n,IP,I,Pp); /* Pp=(I-K*H')*P*(I-K*H')' (Joseph form) */
+        matmul("NN",n,m,m,K,R,KR);  /* KR=K*R */
+        matmulp("NT",n,n,m,KR,K,Pp);/* Pp+=K*R*K' */
+        for (i=0;i<n;i++) for (j=i+1;j<n;j++) {
+            double s=0.5*(Pp[i+j*n]+Pp[j+i*n]);
+            Pp[i+j*n]=Pp[j+i*n]=s;
+        }
     }
-    free(F); free(Q); free(K); free(I);
+    free(F); free(Q); free(K); free(I); free(IP); free(KR);
     return info;
 }
 extern int filter(double *x, double *P, const double *H, const double *v,

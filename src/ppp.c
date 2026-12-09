@@ -640,27 +640,24 @@ static void udpos_ppp(rtk_t *rtk)
 /* temporal update of clock --------------------------------------------------*/
 static void udclk_ppp(rtk_t *rtk)
 {
-    double dtr;
-    int i;
+    double isb;
+    int i,idx;
 
     trace(3,"udclk_ppp:\n");
 
-    /* initialize every epoch for clock (white noise), preserving converged ISB */
-    for (i=0;i<NSYS;i++) {
-        double isb=0.0;
-        if (i>0&&rtk->x[IC(0,&rtk->opt)]!=0.0&&rtk->x[IC(i,&rtk->opt)]!=0.0) {
-            isb=rtk->x[IC(i,&rtk->opt)]-rtk->x[IC(0,&rtk->opt)];
-        }
-        else if (i>0&&i<4) {
-            isb=CLIGHT*rtk->sol.dtr[i];
-        }
-        if (rtk->opt.sateph==EPHOPT_PREC) {
-            dtr=rtk->sol.dtr[0]+isb/CLIGHT;
+    /* reset reference receiver clock (white noise) every epoch */
+    initx(rtk,CLIGHT*rtk->sol.dtr[0],VAR_CLK,IC(0,&rtk->opt));
+
+    /* model inter-system biases (sys - GPS) as slow random walk */
+    for (i=1;i<NSYS;i++) {
+        idx=IC(i,&rtk->opt);
+        if (rtk->P[idx+idx*rtk->nx]<=0.0) {
+            isb=(i<4)?CLIGHT*rtk->sol.dtr[i]:0.0;
+            initx(rtk,isb==0.0?1E-6:isb,VAR_CLK,idx);
         }
         else {
-            dtr=i==0?rtk->sol.dtr[0]:rtk->sol.dtr[0]+rtk->sol.dtr[i];
+            rtk->P[idx+idx*rtk->nx]+=SQR(1E-4)*fabs(rtk->tt);
         }
-        initx(rtk,CLIGHT*dtr,VAR_CLK,IC(i,&rtk->opt));
     }
 }
 /* temporal update of tropospheric parameters --------------------------------*/
@@ -674,7 +671,7 @@ static void udtrop_ppp(rtk_t *rtk)
     if (rtk->x[i]==0.0) {
         ecef2pos(rtk->sol.rr,pos);
         ztd=sbstropcorr(rtk->sol.time,pos,azel,&var);
-        initx(rtk,ztd,var,i);
+        initx(rtk,ztd,MAX(var,VAR_ZTD),i);
 
         if (rtk->opt.tropopt>=TROPOPT_ESTG) {
             for (j=i+1;j<i+3;j++) initx(rtk,1E-6,VAR_GRA,j);
@@ -816,10 +813,12 @@ static void udbias_ppp(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
                     rtk->ambc[i].LCv[0]=0.0;
                     rtk->ambc[i].fixcnt=0;
                 }
-                if (f==1||f==2) {
-                    rtk->ambc[i].n[2]=0;
-                    rtk->ambc[i].LC[2]=0.0;
-                    rtk->ambc[i].LCv[2]=0.0;
+                if (f==0||f==1||f==2) {
+                    if (f==1||f==2||satsys(i+1,NULL)==SYS_CMP) {
+                        rtk->ambc[i].n[2]=0;
+                        rtk->ambc[i].LC[2]=0.0;
+                        rtk->ambc[i].LCv[2]=0.0;
+                    }
                 }
             }
         }
@@ -890,7 +889,7 @@ static void udbias_ppp(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
                 rtk->ambc[sat-1].LCv[0]=0.0;
                 rtk->ambc[sat-1].fixcnt=0;
             }
-            if (f==1||f==2) {
+            if (f==1||f==2||(f==0&&satsys(sat,NULL)==SYS_CMP)) {
                 rtk->ambc[sat-1].n[2]=0;
                 rtk->ambc[sat-1].LC[2]=0.0;
                 rtk->ambc[sat-1].LCv[2]=0.0;
@@ -1080,6 +1079,10 @@ static int ppp_res(int post, const obsd_t *obs, int n, const double *rs,
             }
         }
         antmodel(opt->pcvr,opt->antdel[0],azel+i*2,opt->posopt[1],dantr);
+        /* match receiver PCO/PCV by RF band when slot >=1 carries L1-band signal (e.g. BDS B1C) */
+        for (k=1;k<opt->nf&&k<NFREQ;k++) {
+            if (sat2freq(sat,obs[i].code[k],nav)>1.45E9) dantr[k]=dantr[0];
+        }
 
         /* phase windup model */
         if (!model_phw(rtk->sol.time,sat,nav->pcvs[sat-1].type,
@@ -1122,9 +1125,10 @@ static int ppp_res(int post, const obsd_t *obs, int n, const double *rs,
                 case SYS_IRN: sys_idx=4; break;
                 default:      sys_idx=0; break;
             }
-            cdtr=x[IC(sys_idx,opt)];
+            cdtr=x[IC(0,opt)]+(sys_idx>0?x[IC(sys_idx,opt)]:0.0);
             if (H) {
-                H[IC(sys_idx,opt)+nx*nv]=1.0;
+                H[IC(0,opt)+nx*nv]=1.0;
+                if (sys_idx>0) H[IC(sys_idx,opt)+nx*nv]=1.0;
 
                 if (opt->tropopt==TROPOPT_EST||opt->tropopt==TROPOPT_ESTG) {
                     for (k=0;k<(opt->tropopt>=TROPOPT_ESTG?3:1);k++) {
@@ -1158,7 +1162,12 @@ static int ppp_res(int post, const obsd_t *obs, int n, const double *rs,
             var[nv]=varerr(sat,sys,azel[1+i*2],
                            rtk->ssat[sat-1].snr_rover[frq],
                            j,opt,obs+i);
-            var[nv] +=vart+SQR(C)*vari+var_rs[i];
+            if (opt->ionoopt==IONOOPT_EST) {
+                var[nv] += (vart+var_rs[i])/9.0+SQR(C)*vari;
+            }
+            else {
+                var[nv] += vart+SQR(C)*vari+var_rs[i];
+            }
             if (sys==SYS_GLO&&code==1) var[nv]+=VAR_GLO_IFB;
 
             trace(3,"%s post=%2d sat=%2d %s%d res=%9.4f sig=%9.4f el=%4.1f\n",
@@ -1173,7 +1182,8 @@ static int ppp_res(int post, const obsd_t *obs, int n, const double *rs,
                 continue;
             }
             /* record large post-fit residuals */
-            if (post>0&&fabs(res)>sqrt(var[nv])*THRES_REJECT) {
+            double sig_rej=code?sqrt(var[nv]):MAX(sqrt(var[nv]),0.01);
+            if (post>0&&fabs(res)>sig_rej*THRES_REJECT) {
                 obsi[ne]=i; frqi[ne]=j; ve[ne]=res; ne++;
             }
             if (code==0) rtk->ssat[sat-1].vsat[frq]=1;
@@ -1251,9 +1261,9 @@ static void update_stat(rtk_t *rtk, const obsd_t *obs, int n, int stat)
         }
     }
     rtk->sol.dtr[0]=rtk->x[IC(0,opt)]/CLIGHT; /* GPS */
-    rtk->sol.dtr[1]=(rtk->x[IC(1,opt)]-rtk->x[IC(0,opt)])/CLIGHT; /* GLO-GPS */
-    rtk->sol.dtr[2]=(rtk->x[IC(2,opt)]-rtk->x[IC(0,opt)])/CLIGHT; /* GAL-GPS */
-    rtk->sol.dtr[3]=(rtk->x[IC(3,opt)]-rtk->x[IC(0,opt)])/CLIGHT; /* BDS-GPS */
+    rtk->sol.dtr[1]=rtk->x[IC(1,opt)]/CLIGHT; /* GLO-GPS */
+    rtk->sol.dtr[2]=rtk->x[IC(2,opt)]/CLIGHT; /* GAL-GPS */
+    rtk->sol.dtr[3]=rtk->x[IC(3,opt)]/CLIGHT; /* BDS-GPS */
 
     for (i=0;i<n&&i<MAXOBS;i++) for (j=0;j<opt->nf;j++) {
         rtk->ssat[obs[i].sat-1].snr_rover[j]=obs[i].SNR[j];
@@ -1363,7 +1373,7 @@ extern void pppos(rtk_t *rtk, const obsd_t *obs, int n, const nav_t *nav)
             matcpy(rtk->xa,xp,rtk->nx,1);
             matcpy(rtk->Pa,Pp,rtk->nx,rtk->nx);
 
-            for (i=0;i<3;i++) std[i]=sqrt(Pp[i+i*rtk->nx]);
+            for (i=0;i<3;i++) std[i]=SQRT(Pp[i+i*rtk->nx]);
             if (norm(std,3)<MAX_STD_FIX) stat=SOLQ_FIX;
         }
         else {

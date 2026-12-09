@@ -59,3 +59,4 @@ data_pppar
 *.pos
 *.stat
 test/data
+.vscode/settings.json
